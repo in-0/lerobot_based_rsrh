@@ -281,6 +281,19 @@ def summarize_episode(steps: list[dict], seed: int, success: bool, episode_len: 
     frac_target_is_nearest = (
         sum(target_is_nearest_values) / len(target_is_nearest_values) if target_is_nearest_values else None
     )
+    target_dist_values = sorted(
+        s["predicted_target_dist_to_gt_card"] for s in steps if s.get("predicted_target_dist_to_gt_card") is not None
+    )
+    mean_target_dist = sum(target_dist_values) / len(target_dist_values) if target_dist_values else None
+    median_target_dist = (
+        target_dist_values[len(target_dist_values) // 2]
+        if target_dist_values and len(target_dist_values) % 2 == 1
+        else (
+            (target_dist_values[len(target_dist_values) // 2 - 1] + target_dist_values[len(target_dist_values) // 2]) / 2
+            if target_dist_values
+            else None
+        )
+    )
 
     return {
         "seed": seed,
@@ -305,6 +318,8 @@ def summarize_episode(steps: list[dict], seed: int, success: bool, episode_len: 
         "wrong_object_grounding_majority_of_steps": (
             frac_target_is_nearest < 0.5 if frac_target_is_nearest is not None else None
         ),
+        "mean_predicted_target_dist_to_gt_card": mean_target_dist,
+        "median_predicted_target_dist_to_gt_card": median_target_dist,
         "video": str(video),
     }
 
