@@ -53,6 +53,7 @@ from .eo1.configuration_eo1 import EO1Config
 from .evo1.configuration_evo1 import Evo1Config
 from .fastwam.configuration_fastwam import FastWAMConfig
 from .gaussian_actor.configuration_gaussian_actor import GaussianActorConfig
+from .gift_vla.configuration_qwen35_action import Qwen4ActionConfig
 from .groot.configuration_groot import GrootConfig
 from .lingbot_va.configuration_lingbot_va import LingBotVAConfig
 from .molmoact2.configuration_molmoact2 import MolmoAct2Config
@@ -152,6 +153,10 @@ def get_policy_class(name: str) -> type[PreTrainedPolicy]:
         from .smolvla.modeling_smolvla import SmolVLAPolicy
 
         return SmolVLAPolicy
+    elif name == "qwen4_action":
+        from .gift_vla.modeling_qwen35_action import Qwen35ActionPolicy
+
+        return Qwen35ActionPolicy
     elif name == "cig_vla":
         from .cig_vla.modeling_cig_vla import CIGVLAPolicy
 
@@ -239,6 +244,8 @@ def make_policy_config(policy_type: str, **kwargs) -> PreTrainedConfig:
         return GaussianActorConfig(**kwargs)
     elif policy_type == "smolvla":
         return SmolVLAConfig(**kwargs)
+    elif policy_type == "qwen4_action":
+        return Qwen4ActionConfig(**kwargs)
     elif policy_type == "cig_vla":
         return CIGVLAConfig(**kwargs)
     elif policy_type == "groot":
@@ -548,6 +555,14 @@ def make_pre_post_processors(
         from .fastwam.processor_fastwam import make_fastwam_pre_post_processors
 
         processors = make_fastwam_pre_post_processors(
+            config=policy_cfg,
+            dataset_stats=kwargs.get("dataset_stats"),
+        )
+
+    elif isinstance(policy_cfg, Qwen4ActionConfig):
+        from .gift_vla.processor_qwen35_action import make_qwen4_action_pre_post_processors
+
+        processors = make_qwen4_action_pre_post_processors(
             config=policy_cfg,
             dataset_stats=kwargs.get("dataset_stats"),
         )

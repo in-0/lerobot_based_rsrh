@@ -1,0 +1,56 @@
+# SAFEDIFF branch image.
+# Starts from the GPU base, then installs VLABench the same way as
+# Dockerfile.benchmark.vlabench and overlays this checkout.
+#
+# The build runs as root so it can point DNS at a public resolver. The
+# daemon-injected resolver on this machine does not resolve external hosts.
+#
+# docker build -f docker/Dockerfile.safediff -t lerobot-safediff:vlabench .
+
+FROM huggingface/lerobot-gpu:latest
+
+USER root
+
+ARG VLABENCH_SHA=cf588fe60c0c7282174fe979f5913170cfe69017
+ARG RRT_ALGORITHMS_SHA=e51d95ee489a225220d6ae2a764c4111f6ba7d85
+ARG VLABENCH_ASSETS_REPO=lerobot/vlabench-assets
+
+RUN printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > /etc/resolv.conf && \
+    git clone https://github.com/OpenMOSS/VLABench.git /home/user_lerobot/VLABench && \
+    git -C /home/user_lerobot/VLABench checkout ${VLABENCH_SHA} && \
+    git clone https://github.com/motion-planning/rrt-algorithms.git /home/user_lerobot/rrt-algorithms && \
+    git -C /home/user_lerobot/rrt-algorithms checkout ${RRT_ALGORITHMS_SHA} && \
+    python3 -c "\
+import pathlib; \
+p = pathlib.Path('/home/user_lerobot/VLABench/VLABench/configs/constant.py'); \
+t = p.read_text(); \
+p.write_text(t.replace( \
+    'subdirs = os.listdir(xml_dir)', \
+    'if not os.path.isdir(xml_dir): return []\n    subdirs = os.listdir(xml_dir)'))" && \
+    uv pip install --python /lerobot/.venv/bin/python --no-cache \
+      -e /home/user_lerobot/VLABench -e /home/user_lerobot/rrt-algorithms \
+      mujoco==3.2.2 dm-control==1.0.22 \
+      open3d colorlog scikit-learn openai gdown && \
+    ASSETS_DIR=/home/user_lerobot/VLABench/VLABench/assets && \
+    /lerobot/.venv/bin/python -c "from huggingface_hub import snapshot_download; \
+p = snapshot_download(repo_id='${VLABENCH_ASSETS_REPO}', repo_type='dataset', \
+    local_dir='${ASSETS_DIR}', allow_patterns=['obj/**', 'scenes/**']); \
+print('snapshot_download returned:', p)" && \
+    /lerobot/.venv/bin/python -c "\
+from pathlib import Path; \
+import sys; \
+root = Path('${ASSETS_DIR}'); \
+checks = ['obj/meshes/tablewares/plates', 'obj/meshes/containers/basket', 'obj/meshes/fruit', 'obj/meshes/containers/tray']; \
+failed = []; \
+print(f'Validating VLABench assets under {root}'); \
+[print(f'  {c}: {len(list((root/c).rglob(\"*.xml\")))} XMLs') for c in checks]; \
+[failed.append(c) for c in checks if not any((root/c).rglob('*.xml'))]; \
+sys.exit(f'Empty asset dirs (no *.xml): {failed}') if failed else print('All asset dirs populated.')" && \
+    chown -R user_lerobot:user_lerobot /home/user_lerobot/VLABench /home/user_lerobot/rrt-algorithms
+
+COPY --chown=user_lerobot:user_lerobot . /lerobot
+
+USER user_lerobot
+RUN uv pip install --no-cache --no-deps -e .
+
+CMD ["/bin/bash"]

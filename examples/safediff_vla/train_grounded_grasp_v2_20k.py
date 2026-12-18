@@ -36,6 +36,9 @@ Usage:
 """
 
 import argparse
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 from lerobot.configs.default import DatasetConfig
@@ -113,6 +116,23 @@ def main() -> None:
         use_policy_training_preset=True,
     )
     train(cfg)
+    _render_scenes(Path(args.output_dir), args.steps)
+
+
+def _render_scenes(output_dir: Path, steps: int) -> None:
+    if os.environ.get("RANK", "0") != "0":
+        return
+    ckpt = output_dir / "checkpoints" / f"{steps:06d}" / "pretrained_model"
+    subprocess.check_call(
+        [
+            sys.executable,
+            str(Path(__file__).with_name("render_vlabench_3scenes.py")),
+            "--checkpoint",
+            str(ckpt),
+            "--output-dir",
+            str(output_dir / "videos_3scenes"),
+        ]
+    )
 
 
 if __name__ == "__main__":

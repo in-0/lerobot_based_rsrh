@@ -18,6 +18,7 @@ tmp
 wandb
 data
 outputs
+results
 .vscode
 rl
 media
