@@ -7,15 +7,20 @@ continuous action chunk. The loss is masked L1.
 
 from __future__ import annotations
 
+import logging
 from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 import torch
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
 
-from lerobot.policies.gift_vla.configuration_qwen35_action import Qwen4ActionConfig
+from lerobot.policies.gift_vla.configuration_qwen35_action import Qwen35ActionConfig
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.utils.constants import ACTION, OBS_STATE
+
+logger = logging.getLogger(__name__)
 
 
 class MLPActionHead(nn.Module):
@@ -32,12 +37,48 @@ class MLPActionHead(nn.Module):
         return self.net(queries)
 
 
+def _checkpoint_forward(module: nn.Module, forward: Callable) -> Callable:
+    """Recompute ``forward`` during backward instead of storing its activations."""
+
+    def wrapped(*args, **kwargs):
+        if module.training and torch.is_grad_enabled():
+            return checkpoint(forward, *args, use_reentrant=False, **kwargs)
+        return forward(*args, **kwargs)
+
+    return wrapped
+
+
+def enable_qwen35_gradient_checkpointing(vlm: nn.Module) -> None:
+    """Checkpoint Qwen3.5 vision blocks and decoder layers.
+
+    The installed Qwen3.5 modeling code sets the Hugging Face checkpointing flags
+    but does not recompute layer activations, so each block is wrapped directly.
+    """
+    vlm.config.use_cache = False
+    if hasattr(vlm.config, "text_config"):
+        vlm.config.text_config.use_cache = False
+
+    wrapped = 0
+    for module in vlm.modules():
+        if module.__class__.__name__ not in {"Qwen3_5DecoderLayer", "Qwen3_5VisionBlock"}:
+            continue
+        if getattr(module, "_lerobot_gc_wrapped", False):
+            continue
+        module.forward = _checkpoint_forward(module, module.forward)
+        module._lerobot_gc_wrapped = True
+        wrapped += 1
+    if wrapped == 0:
+        raise RuntimeError("No Qwen3.5 decoder or vision blocks were found for gradient checkpointing.")
+    logger.info("Enabled gradient checkpointing on %d Qwen3.5 blocks.", wrapped)
+
+
 class Qwen35ActionPolicy(PreTrainedPolicy):
-    config_class = Qwen4ActionConfig
-    name = "qwen4_action"
+    config_class = Qwen35ActionConfig
+    name = "qwen35_action"
+    supports_gradient_checkpointing = True
     _fsdp_wrap_modules = ["Qwen3_5DecoderLayer", "Qwen3_5VisionBlock"]
 
-    def __init__(self, config: Qwen4ActionConfig, dataset_stats=None, dataset_meta=None, **kwargs) -> None:
+    def __init__(self, config: Qwen35ActionConfig, dataset_stats=None, dataset_meta=None, **kwargs) -> None:
         super().__init__(config)
         self.config = config
         self.dataset_stats = dataset_stats
@@ -49,6 +90,8 @@ class Qwen35ActionPolicy(PreTrainedPolicy):
         if config.freeze_backbone:
             for param in self.vlm.parameters():
                 param.requires_grad = False
+        if config.gradient_checkpointing:
+            enable_qwen35_gradient_checkpointing(self.vlm)
         hidden = int(getattr(self.vlm.config, "hidden_size", 0) or self.vlm.config.text_config.hidden_size)
         token_ids = self.processor.tokenizer(config.action_token, add_special_tokens=False)["input_ids"]
         if len(token_ids) != 1:
@@ -59,8 +102,21 @@ class Qwen35ActionPolicy(PreTrainedPolicy):
         self.action_head = MLPActionHead(hidden, config.max_action_dim)
         self._action_queue: deque[Tensor] = deque()
 
-    def get_optim_params(self) -> dict:
-        return [p for p in self.parameters() if p.requires_grad]
+    def get_optim_params(self) -> list[dict]:
+        head_params = [
+            p for name, p in self.named_parameters() if p.requires_grad and not name.startswith("vlm.")
+        ]
+        backbone_params = [p for p in self.vlm.parameters() if p.requires_grad]
+        param_groups: list[dict] = [{"params": head_params, "name": "action_head"}]
+        if backbone_params:
+            param_groups.append(
+                {
+                    "params": backbone_params,
+                    "lr": self.config.optimizer_lr_backbone,
+                    "name": "backbone",
+                }
+            )
+        return param_groups
 
     def reset(self) -> None:
         self._action_queue.clear()
@@ -95,7 +151,12 @@ class Qwen35ActionPolicy(PreTrainedPolicy):
         device = batch[OBS_STATE].device
         inputs = self._build_inputs(batch)
         inputs = {k: v.to(device) if torch.is_tensor(v) else v for k, v in inputs.items()}
-        outputs = self.vlm(**inputs, output_hidden_states=True, return_dict=True)
+        outputs = self.vlm(
+            **inputs,
+            output_hidden_states=True,
+            return_dict=True,
+            use_cache=False if self.config.gradient_checkpointing else None,
+        )
         queries = _gather_action_tokens(
             outputs.hidden_states[-1], inputs["input_ids"], self.action_token_id, self.config.chunk_size
         )
